@@ -1,40 +1,67 @@
-# Polybot - Polymarket CLOB Market Making Bot
+# Polymarket NBA Momentum Bot
 
-Production-grade Python market-making bot for Polymarket CLOB on Polygon.
+Automated momentum trading bot for NBA moneyline markets on [Polymarket](https://polymarket.com). Discovers today's NBA games, polls live prices from the CLOB, and executes directional trades based on probability momentum with a trailing stop exit.
 
-## Features
+## How It Works
 
-- **Avellaneda-Stoikov Market Making**: Optimal quoting in logit space with inventory management
-- **Crypto Lag Signal**: BTC/ETH/XRP momentum-based quote skew
-- **Risk Management**: Jump/momentum vetoes, probability stops, inventory caps
-- **Dry Run Mode**: Paper trading for testing strategies
-- **SQLite Persistence**: Full order/fill/position history
+1. **Discovery** — Scans the Gamma API every 30 minutes for today's NBA moneyline markets
+2. **Price Polling** — Fetches implied probabilities from the CLOB every 5 seconds
+3. **Entry Signal** — Buys YES shares when probability jumps >= 4 pp from the previous snapshot (within a configurable range)
+4. **Trailing Stop Exit** — Sells when probability drops >= 2 pp below the high water mark since entry
+5. **One Position Per Game** — Prevents holding both sides of a complementary market (e.g. Lakers AND Celtics)
+
+All strategy logic runs in percentage scale [0-100]. All CLOB API calls use decimal scale [0-1]. Conversion happens at exactly two boundary points in `runner.py`.
+
+## Architecture
+
+```
+Fabric_Polymarket/          # NBA momentum strategy (the trading bot)
+├── main.py                 # CLI entry point (Typer/Rich)
+├── runner.py               # Main async loop — wires discovery + strategy + execution
+├── nba_discovery.py        # Async NBA market discovery via Gamma API
+├── momentum_strategy.py    # State machine: WATCHING → PENDING_ENTRY → OPEN → PENDING_EXIT
+├── config.yaml             # Strategy parameters, risk limits, polling cadence
+└── __main__.py             # python -m Fabric_Polymarket support
+
+src/                        # Execution infrastructure (shared)
+├── polymarket_client/      # CLOB API integration (orders, fills, order books)
+├── main_loop/dry_run.py    # Paper trading adapter with simulated fills
+├── risk/                   # Position tracking, exposure limits
+├── common/                 # Config loading, structured logging, error types
+└── ...                     # Belief state, quoting, lag signal (market-making modules)
+```
 
 ## Installation
 
 ```bash
-# Clone repository
-git clone <repo-url>
-cd btc-latency
+git clone https://github.com/shorya12/polymarket-nba-markets.git
+cd polymarket-nba-markets
 
-# Install with pip
 pip install -e .
-
-# Or with dev dependencies
+# or with dev dependencies
 pip install -e ".[dev]"
 ```
 
 ## Configuration
 
-1. Copy example config:
-```bash
-cp config.example.yaml config.yaml
-cp .env.example .env
+1. Edit strategy parameters in `Fabric_Polymarket/config.yaml`:
+
+```yaml
+momentum:
+  entry_threshold: 4.0    # pp rise to trigger entry
+  exit_buffer: 2.0        # pp below HWM to trigger exit
+  prob_min: 15.0           # min probability to enter (%)
+  prob_max: 100.0          # max probability to enter (%)
+  position_size: 10.0     # USD per trade
+
+risk:
+  max_positions: 5         # max concurrent open positions
+  max_exposure_pct: 0.50   # max % of balance in positions
+  min_balance: 5.0         # stop if balance drops below this
 ```
 
-2. Edit `config.yaml` with your markets and parameters
+2. For live trading, set credentials in `.env`:
 
-3. Edit `.env` with your credentials:
 ```
 POLYBOT_PRIVATE_KEY=your_private_key
 POLYBOT_API_KEY=your_api_key
@@ -44,72 +71,38 @@ POLYBOT_API_PASSPHRASE=your_passphrase
 
 ## Usage
 
-### Start Trading (Dry Run)
+### Paper Trading (Dry Run)
 ```bash
-polybot run --dry-run --config config.yaml
+python -m Fabric_Polymarket.main run --dry-run
 ```
 
-### Start Trading (Live)
+### Live Trading
 ```bash
-polybot run --config config.yaml
+python -m Fabric_Polymarket.main run --live
 ```
 
-### Set Token Approvals
+### Check Positions & Trade History
+```bash
+python -m Fabric_Polymarket.main status
+```
+
+### Approve On-Chain Allowances (required before first live trade)
 ```bash
 polybot approve --config config.yaml
 ```
 
-### Check Status
-```bash
-polybot status --config config.yaml
-```
+## Risk Management
 
-### View Events
-```bash
-polybot events --config config.yaml --limit 50
-```
+- **Exposure limit**: Configurable max % of balance deployed at any time
+- **Position cap**: Max number of concurrent open positions across all games
+- **Min balance guard**: Stops trading if USDC balance falls below threshold
+- **Fill confirmation**: Orders use a state machine (PENDING_ENTRY / PENDING_EXIT) — positions only open/close after confirmed fills
+- **Order timeout**: Unfilled orders are cancelled and state reverts after 30 seconds
+- **Resolved market handling**: Detects resolved games (empty order books) and force-closes positions
 
-## Architecture
+## State Persistence
 
-```
-src/
-├── belief_state/     # Logit-space belief estimation
-├── quoting/          # Avellaneda-Stoikov market making
-├── lag_signal/       # Crypto price feed and skew
-├── risk/             # Vetos, stops, inventory management
-├── polymarket_client/# CLOB API integration
-├── wallet_approval/  # Polygon approvals
-├── persistence/      # SQLite database
-├── main_loop/        # Trading loop and CLI
-└── common/           # Config, logging, errors
-```
-
-## Key Parameters
-
-### Avellaneda-Stoikov
-- `gamma`: Risk aversion (0-1). Higher = wider spreads
-- `base_spread_x`: Base spread multiplier
-
-### Belief State
-- `window_seconds`: Rolling window for volatility
-- `sigma_b_floor`: Minimum belief volatility
-- `jump_z`: Z-score for jump detection
-- `momentum_z`: Z-score for momentum detection
-
-### Risk
-- `stop_prob_low/high`: Probability bounds for trading
-- `max_net_frac`: Maximum position as bankroll fraction
-- `gamma_danger`: Increase gamma near price extremes
-
-## Testing
-
-```bash
-# Run unit tests
-pytest tests/unit/ -v
-
-# Run with coverage
-pytest --cov=src tests/
-```
+Strategy state (open positions, previous probabilities, high water marks) is written to SQLite (`nba_momentum.db`) every tick. On restart, the bot reloads state and resumes where it left off.
 
 ## License
 
