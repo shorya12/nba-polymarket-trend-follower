@@ -6,6 +6,13 @@ __pycache__/
 # C extensions
 *.so
 
+# Docs
+docs/
+
+# ai agents
+.claude/
+.cursor/
+
 # Distribution / packaging
 .Python
 build/

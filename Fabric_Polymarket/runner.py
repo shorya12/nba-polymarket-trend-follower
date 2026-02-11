@@ -14,6 +14,7 @@ Conversion happens ONLY in this file.
 """
 
 import asyncio
+import math
 import signal
 import yaml
 from datetime import datetime
@@ -290,7 +291,7 @@ class NBAMomentumRunner:
         # ── Size: USD / decimal price ────────────────────────────
         position_size_usd = self.strategy.position_size_usd
         shares = position_size_usd / ask_decimal
-        shares = round(shares, 2)
+        shares = math.floor(shares * 100) / 100  # Always round DOWN to stay within budget
 
         if shares < MIN_ORDER_SHARES or shares * ask_decimal < MIN_ORDER_VALUE:
             logger.debug("order_below_minimum", key=key, shares=shares)
@@ -343,16 +344,29 @@ class NBAMomentumRunner:
         if pos is None or pos.shares <= 0:
             return
 
+        # #region agent log  [H1: token mismatch between tick loop and stored position]
+        import json as _json; open("/Users/pro/Documents/GitHub/PolyMarket/polymarket_bot_copy/.cursor/debug.log","a").write(_json.dumps({"hypothesisId":"H1","location":"runner.py:_execute_exit","message":"exit_token_comparison","data":{"key":key,"tick_token_id":token_id[:30],"pos_token_id":pos.token_id[:30],"match":token_id==pos.token_id,"pos_shares":pos.shares,"pos_state":pos.state.value},"timestamp":__import__("time").time()})+"\n")
+        # #endregion
+
         # ── Get best bid (decimal) ───────────────────────────────
         bid_decimal = await self._get_best_bid(token_id)
         if bid_decimal is None or bid_decimal <= 0:
             logger.warning("no_bid_for_exit", key=key)
             return
 
-        sell_size = round(pos.shares, 2)
+        sell_size = math.floor(pos.shares * 100) / 100  # Always round DOWN to avoid exceeding balance
         if sell_size < MIN_ORDER_SHARES:
             logger.debug("sell_below_minimum", key=key, shares=sell_size)
             return
+
+        # #region agent log  [H3: neg_risk + H4: order book state at sell time]
+        try:
+            _book = await self.client.get_order_book(token_id) if isinstance(self.client, PolymarketClient) else None
+            _nr = await self.client._get_neg_risk(token_id) if isinstance(self.client, PolymarketClient) else None
+            open("/Users/pro/Documents/GitHub/PolyMarket/polymarket_bot_copy/.cursor/debug.log","a").write(_json.dumps({"hypothesisId":"H3_H4","location":"runner.py:_execute_exit","message":"sell_context","data":{"key":key,"token_id":token_id[:30],"neg_risk":_nr,"bid_decimal":bid_decimal,"sell_size":sell_size,"book_bids":len(_book.bids) if _book else -1,"book_asks":len(_book.asks) if _book else -1,"best_bid":_book.best_bid_price if _book else None,"best_ask":_book.best_ask_price if _book else None},"timestamp":__import__("time").time()})+"\n")
+        except Exception as _e:
+            open("/Users/pro/Documents/GitHub/PolyMarket/polymarket_bot_copy/.cursor/debug.log","a").write(_json.dumps({"hypothesisId":"H3_H4","location":"runner.py:_execute_exit","message":"sell_context_error","data":{"error":str(_e)},"timestamp":__import__("time").time()})+"\n")
+        # #endregion
 
         # ── Place order (decimal scale) ──────────────────────────
         try:
@@ -406,6 +420,9 @@ class NBAMomentumRunner:
                     self.strategy.confirm_entry_fill(
                         key, fill_price_pct, fill_shares
                     )
+                    # Re-sync CTF allowance so CLOB knows we can sell
+                    # these newly acquired conditional tokens (ERC-1155, needs token_id)
+                    await self._sync_ctf_allowance(pos.token_id)
 
                 elif pos.state == PositionState.PENDING_EXIT:
                     fill_price_decimal = fill_info.get("price", 0)
@@ -457,6 +474,9 @@ class NBAMomentumRunner:
                 for o in open_orders:
                     if o.id == order_id:
                         return False  # still open
+                # #region agent log  [H2: false fill detection - order gone from open list]
+                import json as _json; open("/Users/pro/Documents/GitHub/PolyMarket/polymarket_bot_copy/.cursor/debug.log","a").write(_json.dumps({"hypothesisId":"H2","location":"runner.py:_is_order_filled","message":"order_not_in_open_list","data":{"order_id":order_id[:20],"token_id":token_id[:20],"open_order_count":len(open_orders),"open_order_ids":[o.id[:16] for o in open_orders[:5]]},"timestamp":__import__("time").time()})+"\n")
+                # #endregion
                 return True  # not in open list = filled
 
         except Exception as e:
@@ -482,9 +502,15 @@ class NBAMomentumRunner:
                 fills = await self.client.get_fills(token_id=token_id)
                 for fill in fills:
                     if fill.order_id == order_id:
+                        # #region agent log  [H2: real fill found]
+                        import json as _json; open("/Users/pro/Documents/GitHub/PolyMarket/polymarket_bot_copy/.cursor/debug.log","a").write(_json.dumps({"hypothesisId":"H2","location":"runner.py:_get_fill_info","message":"real_fill_found","data":{"order_id":order_id[:20],"fill_price":fill.price,"fill_size":fill.size,"fill_side":fill.side.value},"timestamp":__import__("time").time()})+"\n")
+                        # #endregion
                         return {"price": fill.price, "size": fill.size}
                 # Fallback: use cached order info
                 order = self.client._order_cache.get(order_id)
+                # #region agent log  [H2: no real fill, using cache fallback]
+                import json as _json; open("/Users/pro/Documents/GitHub/PolyMarket/polymarket_bot_copy/.cursor/debug.log","a").write(_json.dumps({"hypothesisId":"H2","location":"runner.py:_get_fill_info","message":"FALLBACK_to_order_cache","data":{"order_id":order_id[:20],"total_fills_returned":len(fills),"fill_order_ids":[f.order_id[:16] for f in fills[:5]],"cache_hit":order is not None,"cache_price":order.price if order else None,"cache_size":order.original_size if order else None},"timestamp":__import__("time").time()})+"\n")
+                # #endregion
                 if order:
                     return {"price": order.price, "size": order.original_size}
 
@@ -603,7 +629,7 @@ class NBAMomentumRunner:
     # ------------------------------------------------------------------
 
     async def _sync_clob_allowances(self) -> None:
-        """Sync on-chain allowances with the CLOB API cache."""
+        """Sync both USDC and CTF on-chain allowances with the CLOB API cache."""
         try:
             from py_clob_client.clob_types import AssetType, BalanceAllowanceParams
 
@@ -611,6 +637,8 @@ class NBAMomentumRunner:
                 return
 
             logger.info("syncing_clob_allowances")
+
+            # USDC (collateral) — required for BUY orders
             try:
                 usdc_params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
                 await asyncio.to_thread(
@@ -621,17 +649,47 @@ class NBAMomentumRunner:
             except Exception as e:
                 logger.warning("usdc_allowance_sync_failed", error=str(e))
 
-            try:
-                ctf_params = BalanceAllowanceParams(asset_type=AssetType.CONDITIONAL)
-                await asyncio.to_thread(
-                    self.client._client.update_balance_allowance,
-                    ctf_params,
-                )
-            except Exception:
-                pass  # expected without specific token
+            # CTF (conditional tokens) — synced per-token after each entry fill
+            # (ERC-1155 requires a specific token_id, can't do generic sync)
+
+            logger.info("clob_allowances_synced")
 
         except Exception as e:
             logger.error("allowance_sync_error", error=str(e))
+
+    async def _sync_ctf_allowance(self, token_id: str | None = None) -> None:
+        """
+        Sync conditional-token (CTF) allowance with the CLOB API cache.
+
+        Conditional tokens are ERC-1155 — each token_id is a unique asset.
+        Must be called with the specific token_id after buying shares so
+        the CLOB knows we hold sellable tokens.  Without this, SELL orders
+        fail with 'not enough balance / allowance'.
+        """
+        try:
+            from py_clob_client.clob_types import AssetType, BalanceAllowanceParams
+
+            if not isinstance(self.client, PolymarketClient):
+                return
+
+            params = BalanceAllowanceParams(
+                asset_type=AssetType.CONDITIONAL,
+                token_id=token_id,
+            )
+            await asyncio.to_thread(
+                self.client._client.update_balance_allowance,
+                params,
+            )
+            logger.info(
+                "ctf_allowance_synced",
+                token_id=token_id[:20] + "..." if token_id else "generic",
+            )
+        except Exception as e:
+            logger.warning(
+                "ctf_allowance_sync_failed",
+                token_id=token_id[:20] + "..." if token_id else "generic",
+                error=str(e),
+            )
 
     # ------------------------------------------------------------------
     # Status logging

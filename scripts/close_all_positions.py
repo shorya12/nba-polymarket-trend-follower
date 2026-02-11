@@ -8,23 +8,40 @@ This script:
 3. Sells all tokens at market price to close positions
 
 Usage:
-    python scripts/close_all_positions.py [--dry-run]
+    python scripts/close_all_positions.py [--dry-run] [--force]
 
 Arguments:
     --dry-run    Show what would be sold without executing
+    --force      Bypass minimum order value check ($1) to exit positions at any price
 """
 
 import sys
 import os
+import time
+import math
 import requests
 
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from dotenv import load_dotenv
+from web3 import Web3
 from py_clob_client.client import ClobClient
-from py_clob_client.clob_types import OrderArgs, OrderType, PartialCreateOrderOptions
+from py_clob_client.clob_types import OrderArgs, OrderType, PartialCreateOrderOptions, AssetType, BalanceAllowanceParams
 from py_clob_client.order_builder.constants import SELL
+
+# Contract addresses (Polygon mainnet)
+CTF_ADDRESS = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
+EXCHANGE_ADDRESS = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"
+NEG_RISK_EXCHANGE_ADDRESS = "0xC5d563A36AE78145C45a50134d48A1215220f80a"
+NEG_RISK_ADAPTER_ADDRESS = "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"
+
+# Minimal ABIs
+CTF_ABI = [
+    {"constant": True, "inputs": [{"name": "_owner", "type": "address"}, {"name": "_operator", "type": "address"}], "name": "isApprovedForAll", "outputs": [{"name": "", "type": "bool"}], "type": "function"},
+    {"constant": False, "inputs": [{"name": "_operator", "type": "address"}, {"name": "_approved", "type": "bool"}], "name": "setApprovalForAll", "outputs": [], "type": "function"},
+    {"constant": True, "inputs": [{"name": "_owner", "type": "address"}, {"name": "_id", "type": "uint256"}], "name": "balanceOf", "outputs": [{"name": "", "type": "uint256"}], "type": "function"},
+]
 
 
 def get_positions_from_data_api(wallet_address: str) -> list[dict]:
@@ -73,12 +90,66 @@ def get_positions_from_data_api(wallet_address: str) -> list[dict]:
         return []
 
 
+def check_and_fix_onchain_approvals(web3: Web3, account, wallet_address: str, dry_run: bool = False) -> dict:
+    """Check on-chain CTF approvals and set them if missing."""
+    ctf = web3.eth.contract(
+        address=Web3.to_checksum_address(CTF_ADDRESS),
+        abi=CTF_ABI,
+    )
+    results = {}
+    spenders = {
+        "Exchange": EXCHANGE_ADDRESS,
+        "NegRiskExchange": NEG_RISK_EXCHANGE_ADDRESS,
+        "NegRiskAdapter": NEG_RISK_ADAPTER_ADDRESS,
+    }
+    for name, addr in spenders.items():
+        approved = ctf.functions.isApprovedForAll(
+            Web3.to_checksum_address(wallet_address),
+            Web3.to_checksum_address(addr),
+        ).call()
+        results[name] = approved
+        if not approved and not dry_run:
+            print(f"    Setting CTF approval for {name}...")
+            tx = ctf.functions.setApprovalForAll(
+                Web3.to_checksum_address(addr), True,
+            ).build_transaction({
+                "from": wallet_address,
+                "nonce": web3.eth.get_transaction_count(wallet_address, 'pending'),
+                "gas": 100000,
+                "gasPrice": web3.eth.gas_price,
+            })
+            signed = account.sign_transaction(tx)
+            tx_hash = web3.eth.send_raw_transaction(signed.raw_transaction)
+            receipt = web3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
+            if receipt["status"] == 1:
+                print(f"    Approved: {tx_hash.hex()}")
+                results[name] = True
+            else:
+                print(f"    FAILED: {tx_hash.hex()}")
+    return results
+
+
+def get_onchain_balance(web3: Web3, wallet_address: str, token_id: str) -> float:
+    """Get actual on-chain ERC-1155 balance for a specific token."""
+    ctf = web3.eth.contract(
+        address=Web3.to_checksum_address(CTF_ADDRESS),
+        abi=CTF_ABI,
+    )
+    raw = ctf.functions.balanceOf(
+        Web3.to_checksum_address(wallet_address),
+        int(token_id),
+    ).call()
+    # CTF tokens have 6 decimals (like USDC)
+    return raw / 1e6
+
+
 def main():
     """Main entry point."""
     load_dotenv()
     
     # Parse arguments
     dry_run = "--dry-run" in sys.argv or "-n" in sys.argv
+    force = "--force" in sys.argv or "-f" in sys.argv
     
     # Load credentials
     private_key = os.getenv("POLYBOT_PRIVATE_KEY")
@@ -93,7 +164,8 @@ def main():
     host = "https://clob.polymarket.com"
     chain_id = 137  # Polygon mainnet
     
-    print(f"{'[DRY RUN] ' if dry_run else ''}Connecting to Polymarket...")
+    mode_prefix = "[DRY RUN] " if dry_run else ("[FORCE] " if force else "")
+    print(f"{mode_prefix}Connecting to Polymarket...")
     print(f"  Host: {host}")
     print(f"  Chain ID: {chain_id}")
     print(f"  Signature Type: {signature_type}")
@@ -119,7 +191,58 @@ def main():
     
     wallet_address = client.get_address()
     print(f"\nWallet Address: {wallet_address}")
-    
+
+    # Connect Web3 for on-chain checks
+    rpc_urls = [
+        os.getenv("POLYGON_RPC_URL", ""),
+        "https://polygon-mainnet.g.alchemy.com/v2/sPXfpsHtrLgfEO3eZL5KL",
+        "https://polygon-bor-rpc.publicnode.com",
+        "https://polygon-rpc.com",
+    ]
+    web3 = None
+    account = None
+    for rpc_url in rpc_urls:
+        if not rpc_url:
+            continue
+        try:
+            w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 10}))
+            if w3.is_connected():
+                web3 = w3
+                account = web3.eth.account.from_key(private_key)
+                print(f"  Web3 connected via {rpc_url[:40]}...")
+                break
+        except Exception:
+            continue
+    if not web3:
+        print("  Warning: Could not connect to any Polygon RPC")
+
+    # Step 0.5: Check & fix on-chain CTF approvals
+    print("\n--- Checking on-chain CTF approvals ---")
+    if web3:
+        for attempt in range(3):
+            try:
+                approvals = check_and_fix_onchain_approvals(web3, account, wallet_address, dry_run)
+                for name, approved in approvals.items():
+                    status_str = "OK" if approved else "MISSING"
+                    print(f"    CTF -> {name}: {status_str}")
+                break
+            except Exception as e:
+                print(f"  Attempt {attempt+1}/3 failed: {e}")
+                if attempt < 2:
+                    print(f"  Retrying in 12s...")
+                    time.sleep(12)
+                else:
+                    print(f"  Warning: On-chain approval check failed after 3 attempts")
+
+    # Sync CLOB cache
+    print("\n--- Syncing CLOB allowance cache ---")
+    try:
+        usdc_params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
+        client.update_balance_allowance(usdc_params)
+        print("  USDC allowance synced")
+    except Exception as e:
+        print(f"  Warning: USDC allowance sync failed: {e}")
+
     # Step 1: Cancel all open orders first
     print("\n--- Step 1: Cancelling all open orders ---")
     try:
@@ -212,6 +335,34 @@ def main():
             
             # Get current order book to find best bid
             try:
+                print(f"\n  [{title}]")
+
+                # Check on-chain balance first
+                if web3:
+                    onchain_bal = get_onchain_balance(web3, wallet_address, token_id)
+                    print(f"    On-chain balance: {onchain_bal:.6f} shares")
+                    if onchain_bal < 0.01:
+                        print(f"    SKIP: On-chain balance is 0 (Data API stale or false fill)")
+                        errors.append(f"Zero on-chain balance for {title}")
+                        continue
+                    # Use on-chain balance if it differs from Data API
+                    if abs(onchain_bal - size) > 0.01:
+                        print(f"    WARNING: Data API says {size:.4f}, on-chain says {onchain_bal:.4f}")
+                        size = min(onchain_bal, size)  # Be conservative
+
+                # Sync CTF allowance for this specific token before selling
+                try:
+                    ctf_params = BalanceAllowanceParams(
+                        asset_type=AssetType.CONDITIONAL,
+                        token_id=token_id,
+                    )
+                    sync_resp = client.update_balance_allowance(ctf_params)
+                    print(f"    CTF CLOB cache synced for {token_id[:20]}...")
+                    print(f"    Sync response: {sync_resp}")
+                    time.sleep(3)  # Wait for CLOB to propagate allowance
+                except Exception as e:
+                    print(f"    Warning: CTF CLOB cache sync failed: {e}")
+
                 book = client.get_order_book(token_id)
                 # Handle both dict and object response types
                 if hasattr(book, 'bids'):
@@ -219,36 +370,54 @@ def main():
                 else:
                     bids = book.get("bids", [])
                 
-                if not bids:
-                    print(f"\n  [{title}]: No bids available, skipping")
-                    errors.append(f"No bids for {title}")
+                # Get best bid price/size from order book
+                best_bid = 0.0
+                best_bid_size = 0.0
+                if bids:
+                    first_bid = bids[0]
+                    if hasattr(first_bid, 'price'):
+                        best_bid = float(first_bid.price)
+                        best_bid_size = float(getattr(first_bid, "size", 0) or 0)
+                    else:
+                        best_bid = float(first_bid["price"])
+                        best_bid_size = float(first_bid.get("size", 0) or 0)
+
+                # For immediate exits, sell at the actual CLOB best bid.
+                # Using Data API fallback can place resting orders that never fill.
+                sell_price = best_bid
+                price_source = "best_bid"
+
+                if sell_price <= 0:
+                    print("    No active bid available, skipping (would likely remain unfilled)")
+                    errors.append(f"No active bid for {title}")
                     continue
 
-                # Get best bid price (handle both dict and object)
-                first_bid = bids[0]
-                if hasattr(first_bid, 'price'):
-                    best_bid = float(first_bid.price)
-                else:
-                    best_bid = float(first_bid["price"])
-                
                 # Calculate order value
-                order_value = best_bid * size
+                order_value = sell_price * size
                 
-                print(f"\n  [{title}]")
-                print(f"    Token: {token_id[:16]}...")
+                print(f"    Token: {token_id[:20]}...")
                 print(f"    Size: {size:.4f} shares")
-                print(f"    Best Bid: ${best_bid:.4f}")
+                print(f"    Order Book Bid: ${best_bid:.4f}")
+                print(f"    Order Book Top Bid Size: {best_bid_size:.4f} shares")
+                print(f"    Sell Price: ${sell_price:.4f} ({price_source})")
                 print(f"    Order Value: ${order_value:.2f}")
-                
+                # Query CLOB for neg_risk status (more reliable than Data API)
+                try:
+                    neg_risk_clob = client.get_neg_risk(token_id)
+                    print(f"    neg_risk from CLOB API: {neg_risk_clob}")
+                    neg_risk = neg_risk_clob  # Use CLOB value
+                except Exception as e:
+                    print(f"    neg_risk from Data API: {neg_risk} (CLOB query failed: {e})")
+
+                # Check minimum order value ($1)
+                if order_value < 1.0 and not force:
+                    print(f"    Skipping: Order value ${order_value:.2f} below minimum ($1)  [use --force to override]")
+                    errors.append(f"Order value too small for {title}")
+                    continue
+
                 if dry_run:
                     print(f"    [DRY RUN] Would place SELL order")
                     total_sold_value += order_value
-                    continue
-                
-                # Check minimum order value ($1)
-                if order_value < 1.0:
-                    print(f"    Skipping: Order value ${order_value:.2f} below minimum ($1)")
-                    errors.append(f"Order value too small for {title}")
                     continue
                 
                 # Get tick size for this token
@@ -256,36 +425,43 @@ def main():
                     tick_size = client.get_tick_size(token_id)
                 except Exception:
                     tick_size = "0.01"  # Default
+                print(f"    tick_size: {tick_size}")
                 
-                # Round size to 2 decimals
-                size = round(size, 2)
-                
-                # Create sell order at best bid (limit order)
-                order_args = OrderArgs(
-                    token_id=token_id,
-                    price=best_bid,
-                    size=size,
-                    side=SELL,
-                )
-                
-                # Create and post order
-                create_options = PartialCreateOrderOptions(
-                    tick_size=tick_size,
-                    neg_risk=neg_risk,
-                )
-                
-                signed_order = client.create_order(order_args, create_options)
-                response = client.post_order(signed_order, OrderType.GTC)
-                
-                order_id = response.get("orderID", response.get("id", "unknown"))
-                print(f"    Order placed: {order_id[:16]}...")
-                total_sold_value += order_value
-                orders_placed.append({
-                    "order_id": order_id,
-                    "title": title,
-                    "size": size,
-                    "price": best_bid,
-                })
+                # Round size DOWN to 2 decimals (NEVER round up or we exceed balance)
+                size = math.floor(size * 100) / 100
+
+                # For neg_risk, ensure sell_price aligns with tick_size
+                tick = float(tick_size)
+                sell_price = round(round(sell_price / tick) * tick, 4)
+                sell_price = max(sell_price, tick)  # At least one tick
+                print(f"    Adjusted sell price (tick-aligned): ${sell_price:.4f}")
+
+                # Sell
+                try:
+                    order_args = OrderArgs(
+                        token_id=token_id,
+                        price=sell_price,
+                        size=size,
+                        side=SELL,
+                    )
+                    create_options = PartialCreateOrderOptions(
+                        tick_size=tick_size,
+                        neg_risk=neg_risk,
+                    )
+                    signed_order = client.create_order(order_args, create_options)
+                    response = client.post_order(signed_order, OrderType.GTC)
+                    order_id = response.get("orderID", response.get("id", "unknown"))
+                    print(f"    Order placed: {order_id[:16]}... (neg_risk={neg_risk})")
+                    total_sold_value += order_value
+                    orders_placed.append({
+                        "order_id": order_id,
+                        "title": title,
+                        "size": size,
+                        "price": sell_price,
+                    })
+                except Exception as e:
+                    print(f"    FULL SELL FAILED: {e}")
+                    errors.append(f"Error selling {title}: {e}")
                 
             except Exception as e:
                 print(f"\n  Error selling [{title}]: {e}")
@@ -305,7 +481,8 @@ def main():
         print("  --> Redeem these on Polymarket website!")
     
     if active_positions:
-        print(f"\n  Active positions {'estimated' if dry_run else ''} sold: ${total_sold_value:.2f}")
+        label = "estimated executable value" if dry_run else "value listed at bid"
+        print(f"\n  Active positions {label}: ${total_sold_value:.2f}")
     
     if orders_placed:
         print(f"\n  Orders placed: {len(orders_placed)}")
@@ -321,7 +498,7 @@ def main():
         print("\n[DRY RUN] No orders were placed. Run without --dry-run to execute.")
     else:
         if orders_placed:
-            print("\nSell orders placed. They may take time to fill.")
+            print("\nSell orders placed at current best bid. Fills are not guaranteed.")
             print("Check your open orders on Polymarket to confirm fills.")
         if winning_positions:
             print("\nDon't forget to redeem your winning positions on Polymarket!")
