@@ -100,3 +100,4 @@ dmypy.json
 
 # ruff
 .ruff_cache/
+CLAUDE.md
