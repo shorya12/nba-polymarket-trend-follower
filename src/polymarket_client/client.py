@@ -62,6 +62,7 @@ class PolymarketClient:
         """
         self.host = host
         self.chain_id = chain_id
+        self._funder = funder
 
         # Initialize py-clob-client with signature type and funder
         self._client = ClobClient(
@@ -613,7 +614,7 @@ class PolymarketClient:
 
             # ERC20 balanceOf call
             # balanceOf(address) = 0x70a08231 + padded address
-            padded_address = self.address.lower().replace("0x", "").zfill(64)
+            padded_address = self.funds_address.lower().replace("0x", "").zfill(64)
             data = f"0x70a08231{padded_address}"
 
             payload = {
@@ -638,7 +639,7 @@ class PolymarketClient:
 
         # Method 2: Try Gamma API profile endpoint
         try:
-            url = f"https://gamma-api.polymarket.com/profiles/{self.address.lower()}"
+            url = f"https://gamma-api.polymarket.com/profiles/{self.funds_address.lower()}"
 
             async with aiohttp.ClientSession() as session:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
@@ -683,8 +684,13 @@ class PolymarketClient:
 
     @property
     def address(self) -> str:
-        """Get wallet address."""
+        """Get signer wallet address."""
         return self._client.get_address()
+
+    @property
+    def funds_address(self) -> str:
+        """Get the address that holds funds (funder for Gnosis Safe, signer for EOA)."""
+        return self._funder if self._funder else self.address
 
     async def get_positions_from_data_api(self) -> list[dict]:
         """
