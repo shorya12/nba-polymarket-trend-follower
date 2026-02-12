@@ -263,6 +263,36 @@ class MomentumStrategy:
         pos.order_id = None
         logger.warning("exit_failed_reverting", key=key)
 
+    def force_abandon(self, key: str) -> None:
+        """
+        Abandon a ghost position that can't be sold (tokens don't exist on-chain).
+
+        This happens when:
+          - A market resolved while we held tokens (auto-redeemed)
+          - Fill detection was wrong (order wasn't actually filled)
+          - Tokens were sold outside the bot
+
+        We record it as a closed trade with the last known price so PnL
+        tracking stays consistent, then remove from active positions.
+        """
+        pos = self.positions.get(key)
+        if pos is None:
+            return
+
+        trade = self._close_position(
+            pos, pos.high_watermark_pct, reason="ghost_abandoned"
+        )
+        self.closed_trades.append(trade)
+        del self.positions[key]
+        logger.warning(
+            "position_abandoned",
+            key=key,
+            game_id=pos.game_id,
+            team=pos.team,
+            entry_pct=round(pos.entry_price_pct, 2),
+            shares=round(pos.shares, 2),
+        )
+
     def mark_resolved(self, game_id: str) -> None:
         """Force-close all positions in a resolved game."""
         keys_to_remove: list[str] = []

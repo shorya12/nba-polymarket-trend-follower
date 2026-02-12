@@ -11,7 +11,7 @@ Adapted from polymarket_nba_tracker.py.
 import json
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from typing import Any
 
 import aiohttp
@@ -37,6 +37,7 @@ class NBAMarket:
     token_ids: list[str]  # CLOB token IDs, same order as outcomes
     liquidity: float
     volume: float
+    end_date: datetime | None = None
     active: bool = True
 
 
@@ -166,15 +167,27 @@ class NBADiscovery:
 
     @staticmethod
     def _is_game_today(event: dict) -> bool:
-        """Check if an event is scheduled for today."""
+        """
+        Check if an event is scheduled for today (or still in progress).
+
+        NBA games can span midnight UTC (evening US games), so we include
+        events from today AND yesterday.  The Gamma API already filters
+        active=true & closed=false, so yesterday's finished games won't
+        appear here.
+
+        NOTE: We intentionally do NOT filter on market ``endDate``.
+        The Gamma API endDate is the game START time, not when it ends.
+        Using it would block entry on live in-progress games.
+        """
         today = date.today()
+        yesterday = today - timedelta(days=1)
         event_date_str = event.get("eventDate")
         if event_date_str:
             try:
                 event_dt = datetime.fromisoformat(
                     event_date_str.replace("Z", "+00:00")
                 )
-                return event_dt.date() == today
+                return event_dt.date() in (today, yesterday)
             except (ValueError, TypeError):
                 pass
         return False
@@ -243,6 +256,17 @@ class NBADiscovery:
 
                     condition_id = market.get("conditionId", "")
 
+                    # Parse endDate (ISO 8601 from Gamma API)
+                    end_date_val = market.get("endDate")
+                    parsed_end_date: datetime | None = None
+                    if end_date_val:
+                        try:
+                            parsed_end_date = datetime.fromisoformat(
+                                end_date_val.replace("Z", "+00:00")
+                            ).replace(tzinfo=None)
+                        except (ValueError, TypeError):
+                            pass
+
                     best_market = {
                         "market_id": market.get("id", ""),
                         "condition_id": condition_id,
@@ -252,6 +276,7 @@ class NBADiscovery:
                         "volume": float(
                             market.get("volumeNum") or market.get("volume") or 0
                         ),
+                        "end_date": parsed_end_date,
                     }
             except Exception as e:
                 logger.debug("market_parse_error", question=question, error=str(e))
@@ -268,5 +293,6 @@ class NBADiscovery:
             token_ids=best_market["token_ids"],
             liquidity=best_market["liquidity"],
             volume=best_market["volume"],
+            end_date=best_market.get("end_date"),
             active=True,
         )

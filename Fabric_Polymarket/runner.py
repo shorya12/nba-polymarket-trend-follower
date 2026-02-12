@@ -3,6 +3,7 @@ NBAMomentumRunner — main async trading loop.
 
 Wires together:
   - NBADiscovery        → finds today's moneyline markets
+  - WebSocketFeed       → real-time prices via WSS (primary)
   - MomentumStrategy    → generates entry/exit signals (pct scale)
   - PolymarketClient    → places real orders (decimal scale)
   - DryRunAdapter       → simulates orders for paper trading
@@ -28,6 +29,7 @@ from src.polymarket_client.types import OrderSide, OrderBook, Order, OrderStatus
 from src.main_loop.dry_run import DryRunAdapter
 
 from .nba_discovery import NBADiscovery, NBAMarket
+from .ws_feed import WebSocketFeed
 from .momentum_strategy import (
     MomentumStrategy,
     Signal,
@@ -75,6 +77,8 @@ class NBAMomentumRunner:
         self.client: PolymarketClient | DryRunAdapter | None = None
         self.discovery: NBADiscovery | None = None
         self.strategy: MomentumStrategy | None = None
+        self.ws_feed: WebSocketFeed | None = None
+        self._ws_task: asyncio.Task | None = None
 
         # Tracked games
         self.games: list[NBAMarket] = []
@@ -84,6 +88,10 @@ class NBAMomentumRunner:
         # Balance
         self._usdc_balance: float = 0.0
         self._last_balance_refresh: datetime | None = None
+
+        # Exit failure tracking: key -> consecutive failure count
+        self._exit_fail_counts: dict[str, int] = {}
+        self.MAX_EXIT_RETRIES = 3  # abandon ghost position after this many
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -140,8 +148,30 @@ class NBAMomentumRunner:
             position_size_usd=mom_cfg.get("position_size", 10.0),
         )
 
+        # ── Validate restored positions (live mode) ─────────────
+        if not self.dry_run and self.strategy.open_position_count() > 0:
+            await self._validate_restored_positions()
+
         # ── Discover markets ─────────────────────────────────────
         await self._refresh_markets()
+
+        # ── WebSocket feed (real-time prices) ──────────────────
+        if not self.dry_run:
+            all_token_ids = []
+            for game in self.games:
+                all_token_ids.extend(game.token_ids)
+            self.ws_feed = WebSocketFeed(
+                token_ids=all_token_ids,
+                on_resolved=self._on_market_resolved,
+            )
+            self._ws_task = asyncio.create_task(self.ws_feed.run())
+            # Give WS a moment to connect and receive initial book snapshots
+            await asyncio.sleep(2)
+            logger.info(
+                "ws_feed_started",
+                tokens=len(all_token_ids),
+                connected=self.ws_feed.is_connected,
+            )
 
         # ── Signal handling ──────────────────────────────────────
         loop = asyncio.get_event_loop()
@@ -159,9 +189,24 @@ class NBAMomentumRunner:
 
         await self._run_loop()
 
+    async def _on_market_resolved(self, condition_id: str) -> None:
+        """Callback from WSS feed when a market resolves."""
+        for game in self.games:
+            if game.condition_id == condition_id:
+                logger.info("market_resolved_via_ws", game=game.title)
+                game.active = False
+                self.strategy.mark_resolved(game.game_id)
+                return
+
     async def stop(self) -> None:
         logger.info("nba_momentum_stopping")
         self._running = False
+
+        # Stop WebSocket feed
+        if self.ws_feed:
+            await self.ws_feed.close()
+        if self._ws_task:
+            self._ws_task.cancel()
 
         # Cancel open orders
         if self.client:
@@ -184,6 +229,68 @@ class NBAMomentumRunner:
             "nba_momentum_stopped",
             total_ticks=self._tick_count,
         )
+
+    # ------------------------------------------------------------------
+    # Startup validation
+    # ------------------------------------------------------------------
+
+    async def _validate_restored_positions(self) -> None:
+        """
+        Verify restored positions still exist on-chain.
+
+        For each restored position, try a CTF allowance sync. If the CLOB
+        returns an error for the token, the position is a ghost (market
+        resolved or tokens already sold). Abandon it immediately rather
+        than entering the infinite sell-retry loop.
+        """
+        keys_to_abandon: list[str] = []
+
+        for key, pos in list(self.strategy.positions.items()):
+            if pos.state not in (PositionState.OPEN, PositionState.PENDING_EXIT):
+                continue
+
+            try:
+                # Quick check: try to sync CTF allowance for this token
+                await self._sync_ctf_allowance(pos.token_id)
+
+                # Also verify via open orders / market status
+                if isinstance(self.client, PolymarketClient):
+                    # Try to get the order book — if it fails, market is likely resolved
+                    book = await self.client.get_order_book(pos.token_id)
+                    if book is None or (book.best_bid_price is None and book.best_ask_price is None):
+                        logger.warning(
+                            "restored_position_no_book",
+                            key=key,
+                            token_id=pos.token_id[:20] + "...",
+                        )
+                        keys_to_abandon.append(key)
+                        continue
+
+                logger.info(
+                    "restored_position_valid",
+                    key=key,
+                    team=pos.team,
+                    shares=round(pos.shares, 2),
+                )
+            except Exception as e:
+                logger.warning(
+                    "restored_position_invalid",
+                    key=key,
+                    error=str(e),
+                )
+                keys_to_abandon.append(key)
+
+        for key in keys_to_abandon:
+            logger.warning(
+                "abandoning_stale_position",
+                key=key,
+                reason="position not valid on startup",
+            )
+            self.strategy.force_abandon(key)
+
+        if keys_to_abandon:
+            db_path = self.config.get("database", {}).get("path", "nba_momentum.db")
+            self.strategy.save_state(db_path)
 
     # ------------------------------------------------------------------
     # Main loop
@@ -245,7 +352,29 @@ class NBAMomentumRunner:
                 key = f"{game.game_id}|{team}"
 
                 # ── Fetch price (decimal 0-1) ────────────────────
-                price_decimal = await self.discovery.fetch_price(token_id)
+                # Primary: WebSocket feed (near real-time)
+                # Fallback: REST polling via discovery
+                #
+                # IMPORTANT: When WS is connected but returns 0 for a
+                # specific token, that means data is stale (no updates
+                # in 30s).  This is strong evidence the market resolved.
+                # Do NOT fall back to REST in this case — the REST API
+                # returns cached prices for resolved markets indefinitely,
+                # which prevents resolution detection and keeps the bot
+                # stuck on dead markets.
+                ws_stale = False
+                if self.ws_feed and self.ws_feed.is_connected:
+                    price_decimal = self.ws_feed.get_price(token_id)
+                    if price_decimal <= 0:
+                        ws_stale = True
+                else:
+                    price_decimal = 0.0
+
+                # Only fall back to REST when WS is disconnected or has
+                # never seen this token (fresh subscription).
+                if price_decimal <= 0 and not ws_stale:
+                    price_decimal = await self.discovery.fetch_price(token_id)
+
                 if price_decimal <= 0:
                     self._track_empty_book(token_id, game)
                     continue
@@ -253,6 +382,15 @@ class NBAMomentumRunner:
 
                 # ── CONVERT decimal → pct ────────────────────────
                 prob_pct = price_decimal * 100.0
+
+                # ── Detect resolved markets by extreme prices ────
+                # Resolved markets settle at ~0% or ~100%.  The WS
+                # keeps sending data for them, so stale detection
+                # doesn't help.  Prices <=1% or >=99% mean the game
+                # is decided — no meaningful trading possible.
+                if prob_pct <= 1.0 or prob_pct >= 99.0:
+                    self._track_empty_book(token_id, game)
+                    continue
 
                 # ── Strategy signal ──────────────────────────────
                 sig = self.strategy.update(key, game.game_id, prob_pct)
@@ -364,6 +502,12 @@ class NBAMomentumRunner:
             )
             return
 
+        # ── Sync CTF allowance before SELL ─────────────────────
+        # CLOB cache may have expired since the post-fill sync.
+        # This is cheap (one REST call) and prevents the
+        # "not enough balance / allowance" loop.
+        await self._sync_ctf_allowance(token_id)
+
         # ── Place order (decimal scale) ──────────────────────────
         try:
             order = await self.client.place_limit_order(
@@ -372,6 +516,7 @@ class NBAMomentumRunner:
                 price=bid_decimal,
                 size=sell_size,
             )
+            self._exit_fail_counts.pop(key, None)  # reset on success
             self.strategy.set_pending_exit(key=key, order_id=order.id)
             logger.info(
                 "SELL_ORDER",
@@ -383,7 +528,24 @@ class NBAMomentumRunner:
             )
         except Exception as e:
             logger.error("exit_order_failed", key=key, error=str(e))
-            self.strategy.exit_failed(key)
+
+            # Track consecutive exit failures — if we keep getting
+            # "not enough balance / allowance", the position is a ghost
+            # (tokens already sold, resolved, or never actually held).
+            fail_count = self._exit_fail_counts.get(key, 0) + 1
+            self._exit_fail_counts[key] = fail_count
+
+            if fail_count >= self.MAX_EXIT_RETRIES:
+                logger.warning(
+                    "ghost_position_abandoned",
+                    key=key,
+                    consecutive_failures=fail_count,
+                    reason="position likely does not exist on-chain",
+                )
+                self.strategy.force_abandon(key)
+                self._exit_fail_counts.pop(key, None)
+            else:
+                self.strategy.exit_failed(key)
 
     # ------------------------------------------------------------------
     # Fill confirmation
@@ -511,16 +673,21 @@ class NBAMomentumRunner:
     # ------------------------------------------------------------------
 
     async def _get_best_ask(self, token_id: str) -> float | None:
-        """Fetch best ask price (decimal) from order book."""
+        """Fetch best ask price (decimal). WSS primary, REST fallback."""
         try:
+            # Primary: WebSocket feed
+            if self.ws_feed and self.ws_feed.is_connected:
+                ask = self.ws_feed.get_best_ask(token_id)
+                if ask is not None:
+                    return ask
+
+            # Fallback: REST order book
             if isinstance(self.client, PolymarketClient):
                 book = await self.client.get_order_book(token_id)
                 return book.best_ask_price
 
             elif isinstance(self.client, DryRunAdapter):
-                # In dry run, use the CLOB price from discovery as the "ask"
                 price = await self.discovery.fetch_price(token_id)
-                # Simulate a small spread: ask = price + 0.005
                 return price + 0.005 if price > 0 else None
 
         except Exception as e:
@@ -528,15 +695,21 @@ class NBAMomentumRunner:
             return None
 
     async def _get_best_bid(self, token_id: str) -> float | None:
-        """Fetch best bid price (decimal) from order book."""
+        """Fetch best bid price (decimal). WSS primary, REST fallback."""
         try:
+            # Primary: WebSocket feed
+            if self.ws_feed and self.ws_feed.is_connected:
+                bid = self.ws_feed.get_best_bid(token_id)
+                if bid is not None:
+                    return bid
+
+            # Fallback: REST order book
             if isinstance(self.client, PolymarketClient):
                 book = await self.client.get_order_book(token_id)
                 return book.best_bid_price
 
             elif isinstance(self.client, DryRunAdapter):
                 price = await self.discovery.fetch_price(token_id)
-                # Simulate a small spread: bid = price - 0.005
                 return price - 0.005 if price > 0 else None
 
         except Exception as e:
@@ -559,6 +732,18 @@ class NBAMomentumRunner:
                     games=len(self.games),
                     titles=[g.title for g in self.games],
                 )
+                # Sync WS subscriptions with new markets
+                if self.ws_feed:
+                    new_token_ids = []
+                    for game in self.games:
+                        new_token_ids.extend(game.token_ids)
+                    # Unsubscribe stale, subscribe new
+                    stale = self.ws_feed.subscribed_tokens - set(new_token_ids)
+                    fresh = set(new_token_ids) - self.ws_feed.subscribed_tokens
+                    if stale:
+                        await self.ws_feed.unsubscribe(list(stale))
+                    if fresh:
+                        await self.ws_feed.subscribe(list(fresh))
             elif not self.games:
                 logger.warning("no_nba_games_today")
 
@@ -710,6 +895,28 @@ class NBAMomentumRunner:
                     f"{pos.team}: {pos.entry_price_pct:.1f}%→HWM {pos.high_watermark_pct:.1f}%"
                 )
 
+        # Build price snapshot for active games
+        price_snapshot: list[str] = []
+        for game in self.games:
+            if not game.active:
+                continue
+            for idx, team in enumerate(game.outcomes):
+                token_id = game.token_ids[idx] if idx < len(game.token_ids) else None
+                if not token_id:
+                    continue
+                key = f"{game.game_id}|{team}"
+                prev = self.strategy.prev_probs.get(key)
+                if self.ws_feed and self.ws_feed.is_connected:
+                    price = self.ws_feed.get_price(token_id)
+                    source = "ws"
+                else:
+                    price = 0.0
+                    source = "none"
+                pct = round(price * 100, 1) if price > 0 else 0
+                prev_str = f"{prev:.1f}" if prev is not None else "?"
+                delta = round(pct - prev, 1) if prev is not None and pct > 0 else 0
+                price_snapshot.append(f"{team}={pct}%(Δ{delta:+.1f})")
+
         logger.info(
             "STATUS",
             tick=self._tick_count,
@@ -718,6 +925,7 @@ class NBAMomentumRunner:
             exposure_usd=round(exposure, 2),
             balance=round(self._usdc_balance, 2),
             positions=positions_info or "none",
+            prices=" | ".join(price_snapshot) if price_snapshot else "no_data",
         )
 
     # ------------------------------------------------------------------
