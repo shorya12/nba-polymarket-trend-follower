@@ -83,6 +83,7 @@ class NBAMomentumRunner:
 
         # Balance
         self._usdc_balance: float = 0.0
+        self._last_balance_refresh: datetime | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -197,6 +198,9 @@ class NBAMomentumRunner:
                 # Refresh markets periodically
                 if self._should_refresh_markets():
                     await self._refresh_markets()
+
+                # Refresh balance periodically
+                await self._refresh_balance()
 
                 # Core tick: poll prices, generate signals, execute
                 await self._tick()
@@ -344,10 +348,6 @@ class NBAMomentumRunner:
         if pos is None or pos.shares <= 0:
             return
 
-        # #region agent log  [H1: token mismatch between tick loop and stored position]
-        import json as _json; open("/Users/pro/Documents/GitHub/PolyMarket/polymarket_bot_copy/.cursor/debug.log","a").write(_json.dumps({"hypothesisId":"H1","location":"runner.py:_execute_exit","message":"exit_token_comparison","data":{"key":key,"tick_token_id":token_id[:30],"pos_token_id":pos.token_id[:30],"match":token_id==pos.token_id,"pos_shares":pos.shares,"pos_state":pos.state.value},"timestamp":__import__("time").time()})+"\n")
-        # #endregion
-
         # ── Get best bid (decimal) ───────────────────────────────
         bid_decimal = await self._get_best_bid(token_id)
         if bid_decimal is None or bid_decimal <= 0:
@@ -355,18 +355,14 @@ class NBAMomentumRunner:
             return
 
         sell_size = math.floor(pos.shares * 100) / 100  # Always round DOWN to avoid exceeding balance
-        if sell_size < MIN_ORDER_SHARES:
-            logger.debug("sell_below_minimum", key=key, shares=sell_size)
+        if sell_size < MIN_ORDER_SHARES or sell_size * bid_decimal < MIN_ORDER_VALUE:
+            logger.debug(
+                "sell_below_minimum",
+                key=key,
+                shares=sell_size,
+                value=round(sell_size * bid_decimal, 2),
+            )
             return
-
-        # #region agent log  [H3: neg_risk + H4: order book state at sell time]
-        try:
-            _book = await self.client.get_order_book(token_id) if isinstance(self.client, PolymarketClient) else None
-            _nr = await self.client._get_neg_risk(token_id) if isinstance(self.client, PolymarketClient) else None
-            open("/Users/pro/Documents/GitHub/PolyMarket/polymarket_bot_copy/.cursor/debug.log","a").write(_json.dumps({"hypothesisId":"H3_H4","location":"runner.py:_execute_exit","message":"sell_context","data":{"key":key,"token_id":token_id[:30],"neg_risk":_nr,"bid_decimal":bid_decimal,"sell_size":sell_size,"book_bids":len(_book.bids) if _book else -1,"book_asks":len(_book.asks) if _book else -1,"best_bid":_book.best_bid_price if _book else None,"best_ask":_book.best_ask_price if _book else None},"timestamp":__import__("time").time()})+"\n")
-        except Exception as _e:
-            open("/Users/pro/Documents/GitHub/PolyMarket/polymarket_bot_copy/.cursor/debug.log","a").write(_json.dumps({"hypothesisId":"H3_H4","location":"runner.py:_execute_exit","message":"sell_context_error","data":{"error":str(_e)},"timestamp":__import__("time").time()})+"\n")
-        # #endregion
 
         # ── Place order (decimal scale) ──────────────────────────
         try:
@@ -474,9 +470,6 @@ class NBAMomentumRunner:
                 for o in open_orders:
                     if o.id == order_id:
                         return False  # still open
-                # #region agent log  [H2: false fill detection - order gone from open list]
-                import json as _json; open("/Users/pro/Documents/GitHub/PolyMarket/polymarket_bot_copy/.cursor/debug.log","a").write(_json.dumps({"hypothesisId":"H2","location":"runner.py:_is_order_filled","message":"order_not_in_open_list","data":{"order_id":order_id[:20],"token_id":token_id[:20],"open_order_count":len(open_orders),"open_order_ids":[o.id[:16] for o in open_orders[:5]]},"timestamp":__import__("time").time()})+"\n")
-                # #endregion
                 return True  # not in open list = filled
 
         except Exception as e:
@@ -502,15 +495,9 @@ class NBAMomentumRunner:
                 fills = await self.client.get_fills(token_id=token_id)
                 for fill in fills:
                     if fill.order_id == order_id:
-                        # #region agent log  [H2: real fill found]
-                        import json as _json; open("/Users/pro/Documents/GitHub/PolyMarket/polymarket_bot_copy/.cursor/debug.log","a").write(_json.dumps({"hypothesisId":"H2","location":"runner.py:_get_fill_info","message":"real_fill_found","data":{"order_id":order_id[:20],"fill_price":fill.price,"fill_size":fill.size,"fill_side":fill.side.value},"timestamp":__import__("time").time()})+"\n")
-                        # #endregion
                         return {"price": fill.price, "size": fill.size}
                 # Fallback: use cached order info
                 order = self.client._order_cache.get(order_id)
-                # #region agent log  [H2: no real fill, using cache fallback]
-                import json as _json; open("/Users/pro/Documents/GitHub/PolyMarket/polymarket_bot_copy/.cursor/debug.log","a").write(_json.dumps({"hypothesisId":"H2","location":"runner.py:_get_fill_info","message":"FALLBACK_to_order_cache","data":{"order_id":order_id[:20],"total_fills_returned":len(fills),"fill_order_ids":[f.order_id[:16] for f in fills[:5]],"cache_hit":order is not None,"cache_price":order.price if order else None,"cache_size":order.original_size if order else None},"timestamp":__import__("time").time()})+"\n")
-                # #endregion
                 if order:
                     return {"price": order.price, "size": order.original_size}
 
@@ -611,6 +598,22 @@ class NBAMomentumRunner:
     # ------------------------------------------------------------------
     # Exposure estimation
     # ------------------------------------------------------------------
+
+    async def _refresh_balance(self) -> None:
+        """Refresh USDC balance periodically (every 60s)."""
+        now = datetime.utcnow()
+        if (
+            self._last_balance_refresh is not None
+            and (now - self._last_balance_refresh).total_seconds() < 60
+        ):
+            return
+        try:
+            if isinstance(self.client, PolymarketClient):
+                self._usdc_balance = await self.client.get_usdc_balance()
+                self._last_balance_refresh = now
+                logger.debug("balance_refreshed", balance=round(self._usdc_balance, 2))
+        except Exception as e:
+            logger.debug("balance_refresh_failed", error=str(e))
 
     def _estimate_total_exposure(self) -> float:
         """Estimate total USD deployed in open + pending positions."""
