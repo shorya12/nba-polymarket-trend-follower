@@ -29,6 +29,7 @@ from src.polymarket_client.types import OrderSide, OrderBook, Order, OrderStatus
 from src.main_loop.dry_run import DryRunAdapter
 
 from .nba_discovery import NBADiscovery, NBAMarket
+from .nba_game_state import GameState, fetch_game_states, match_polymarket_to_espn
 from .ws_feed import WebSocketFeed
 from .momentum_strategy import (
     MomentumStrategy,
@@ -93,6 +94,10 @@ class NBAMomentumRunner:
         self._exit_fail_counts: dict[str, int] = {}
         self.MAX_EXIT_RETRIES = 3  # abandon ghost position after this many
 
+        # ESPN game state (for Q3 detection)
+        self._game_states: list[GameState] = []
+        self._last_game_state_refresh: datetime | None = None
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -138,15 +143,32 @@ class NBAMomentumRunner:
 
         # ── Strategy (restore persisted state) ───────────────────
         mom_cfg = cfg.get("momentum", {})
+        q3_cfg = cfg.get("q3_leader", {})
         db_path = cfg.get("database", {}).get("path", "nba_momentum.db")
-        self.strategy = MomentumStrategy.load_state(
-            db_path,
-            entry_threshold_pct=mom_cfg.get("entry_threshold", 4.0),
-            exit_buffer_pct=mom_cfg.get("exit_buffer", 2.0),
-            prob_min_pct=mom_cfg.get("prob_min", 15.0),
-            prob_max_pct=mom_cfg.get("prob_max", 100.0),
-            position_size_usd=mom_cfg.get("position_size", 10.0),
-        )
+
+        if q3_cfg.get("enabled", False):
+            self.strategy = MomentumStrategy.load_state(
+                db_path,
+                entry_threshold_pct=q3_cfg.get("entry_threshold", 15.0),
+                exit_buffer_pct=q3_cfg.get("exit_buffer", 2.0),
+                prob_min_pct=q3_cfg.get("prob_min", 15.0),
+                prob_max_pct=q3_cfg.get("prob_max", 90.0),
+                position_size_usd=q3_cfg.get("position_size", 100.0),
+                lookback_ticks=q3_cfg.get("lookback_ticks", 12),
+                q3_leader_mode=True,
+                leader_threshold_pct=q3_cfg.get("leader_threshold", 60.0),
+                hold_seconds=q3_cfg.get("hold_seconds", 600.0),
+            )
+        else:
+            self.strategy = MomentumStrategy.load_state(
+                db_path,
+                entry_threshold_pct=mom_cfg.get("entry_threshold", 4.0),
+                exit_buffer_pct=mom_cfg.get("exit_buffer", 2.0),
+                prob_min_pct=mom_cfg.get("prob_min", 15.0),
+                prob_max_pct=mom_cfg.get("prob_max", 100.0),
+                position_size_usd=mom_cfg.get("position_size", 10.0),
+                lookback_ticks=mom_cfg.get("lookback_ticks", 5),
+            )
 
         # ── Validate restored positions (live mode) ─────────────
         if not self.dry_run and self.strategy.open_position_count() > 0:
@@ -306,6 +328,10 @@ class NBAMomentumRunner:
                 if self._should_refresh_markets():
                     await self._refresh_markets()
 
+                # Refresh ESPN game states periodically (for Q3 detection)
+                if self._should_refresh_game_states():
+                    await self._refresh_game_states()
+
                 # Refresh balance periodically
                 await self._refresh_balance()
 
@@ -393,7 +419,11 @@ class NBAMomentumRunner:
                     continue
 
                 # ── Strategy signal ──────────────────────────────
-                sig = self.strategy.update(key, game.game_id, prob_pct)
+                # Resolve Q3 status for this game via ESPN
+                game_state = match_polymarket_to_espn(game.outcomes, self._game_states)
+                is_q3 = game_state.is_q3 if game_state is not None else True  # default True = permissive
+
+                sig = self.strategy.update(key, game.game_id, prob_pct, is_q3=is_q3)
 
                 if sig == Signal.ENTER_LONG:
                     # Respect max positions limit
@@ -760,6 +790,22 @@ class NBAMomentumRunner:
         )
         elapsed = (datetime.utcnow() - self._last_market_refresh).total_seconds()
         return elapsed >= refresh_minutes * 60
+
+    def _should_refresh_game_states(self) -> bool:
+        if self._last_game_state_refresh is None:
+            return True
+        return (datetime.utcnow() - self._last_game_state_refresh).total_seconds() > 30
+
+    async def _refresh_game_states(self) -> None:
+        """Fetch current ESPN game states for Q3 detection."""
+        try:
+            session = await self.discovery._get_session()
+            self._game_states = await fetch_game_states(session)
+            self._last_game_state_refresh = datetime.utcnow()
+            logger.debug("game_states_refreshed", count=len(self._game_states))
+        except Exception as e:
+            logger.warning("game_state_refresh_failed", error=str(e))
+            # Keep stale states; is_q3 defaults True in _tick so we keep trading
 
     # ------------------------------------------------------------------
     # Resolved market detection

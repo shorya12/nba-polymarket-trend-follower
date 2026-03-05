@@ -17,6 +17,7 @@ Constraints:
 
 import json
 import sqlite3
+from collections import deque
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from enum import Enum
@@ -84,8 +85,9 @@ class MomentumStrategy:
     """
     Live momentum strategy.
 
-    Entry:  Buy YES when probability rises >= entry_threshold_pct from
-            the previous snapshot, and probability is in [prob_min, prob_max].
+    Entry:  Buy YES when probability rises >= entry_threshold_pct over
+            the last ``lookback_ticks`` ticks (rolling window), and
+            probability is in [prob_min, prob_max].
     Exit:   Trailing stop — sell when price drops >= exit_buffer_pct below
             the high water mark recorded since entry.
 
@@ -99,15 +101,25 @@ class MomentumStrategy:
         prob_min_pct: float = 15.0,
         prob_max_pct: float = 100.0,
         position_size_usd: float = 10.0,
+        lookback_ticks: int = 5,
+        # --- Q3 leader mode ---
+        q3_leader_mode: bool = False,
+        leader_threshold_pct: float = 60.0,
+        hold_seconds: float = 0.0,         # 0 = disabled (no time-based exit)
     ) -> None:
         self.entry_threshold_pct = entry_threshold_pct
         self.exit_buffer_pct = exit_buffer_pct
         self.prob_min_pct = prob_min_pct
         self.prob_max_pct = prob_max_pct
         self.position_size_usd = position_size_usd
+        self.lookback_ticks = lookback_ticks
+        self.q3_leader_mode = q3_leader_mode
+        self.leader_threshold_pct = leader_threshold_pct
+        self.hold_seconds = hold_seconds
 
         # Per-key state  (key = "game_id|team")
-        self.prev_probs: dict[str, float] = {}          # previous pct
+        self.prev_probs: dict[str, float] = {}          # previous pct (for STATUS delta)
+        self.price_history: dict[str, deque[float]] = {} # rolling window for entry
         self.positions: dict[str, OpenPosition] = {}     # active slots
         self.closed_trades: list[ClosedTrade] = []
 
@@ -115,7 +127,7 @@ class MomentumStrategy:
     # Core tick
     # ------------------------------------------------------------------
 
-    def update(self, key: str, game_id: str, prob_pct: float) -> Signal:
+    def update(self, key: str, game_id: str, prob_pct: float, *, is_q3: bool = True) -> Signal:
         """
         Feed a new probability snapshot and return a trading signal.
 
@@ -123,14 +135,25 @@ class MomentumStrategy:
             key:      Unique key  "game_id|team"
             game_id:  Game identifier (used for one-per-game check)
             prob_pct: Current implied probability in pct [0-100]
+            is_q3:    Whether the game is currently in Q3 (default True = permissive)
 
         Returns:
             Signal indicating what the runner should do.
         """
         pos = self.positions.get(key)
 
-        # ── Open position: check trailing stop ───────────────────────
+        # ── Open position: check exits ────────────────────────────────
         if pos is not None and pos.state == PositionState.OPEN:
+            # Q3 leader mode: force exit when Q4 begins
+            if self.q3_leader_mode and not is_q3:
+                return Signal.EXIT
+
+            # Time-based hold exit
+            if self.hold_seconds > 0 and pos.entry_time:
+                elapsed = (datetime.utcnow() - datetime.fromisoformat(pos.entry_time)).total_seconds()
+                if elapsed >= self.hold_seconds:
+                    return Signal.EXIT
+
             if prob_pct > pos.high_watermark_pct:
                 pos.high_watermark_pct = prob_pct
 
@@ -149,18 +172,33 @@ class MomentumStrategy:
             self.prev_probs[key] = prob_pct
             return Signal.HOLD
 
-        # ── Watching: check entry ────────────────────────────────────
-        prev = self.prev_probs.get(key)
+        # ── Watching: check entry (rolling window) ────────────────────
         self.prev_probs[key] = prob_pct
 
-        if prev is None:
+        # Q3 leader mode gates
+        if self.q3_leader_mode:
+            if not is_q3:
+                return Signal.HOLD
+            if prob_pct < self.leader_threshold_pct:
+                return Signal.HOLD
+
+        # Build rolling price window per key
+        if key not in self.price_history:
+            self.price_history[key] = deque(maxlen=self.lookback_ticks)
+        history = self.price_history[key]
+        history.append(prob_pct)
+
+        # Need a full window before we can compare
+        if len(history) < self.lookback_ticks:
             return Signal.HOLD
 
         # One position per game guard
         if self._game_has_position(game_id):
             return Signal.HOLD
 
-        if prob_pct >= prev + self.entry_threshold_pct:
+        # Compare current price to the price N ticks ago
+        baseline = history[0]
+        if prob_pct >= baseline + self.entry_threshold_pct:
             if self.prob_min_pct <= prob_pct <= self.prob_max_pct:
                 return Signal.ENTER_LONG
 
@@ -251,6 +289,7 @@ class MomentumStrategy:
             key=key,
             entry_pct=round(trade.entry_price_pct, 2),
             exit_pct=round(trade.exit_price_pct, 2),
+            hwm_pct=round(trade.high_watermark_pct, 2),
             pnl=round(trade.pnl_dollars, 2),
         )
 
@@ -452,6 +491,10 @@ class MomentumStrategy:
         prob_min_pct: float = 15.0,
         prob_max_pct: float = 100.0,
         position_size_usd: float = 10.0,
+        lookback_ticks: int = 5,
+        q3_leader_mode: bool = False,
+        leader_threshold_pct: float = 60.0,
+        hold_seconds: float = 0.0,
     ) -> "MomentumStrategy":
         """
         Restore strategy state from SQLite.
@@ -464,6 +507,10 @@ class MomentumStrategy:
             prob_min_pct=prob_min_pct,
             prob_max_pct=prob_max_pct,
             position_size_usd=position_size_usd,
+            lookback_ticks=lookback_ticks,
+            q3_leader_mode=q3_leader_mode,
+            leader_threshold_pct=leader_threshold_pct,
+            hold_seconds=hold_seconds,
         )
 
         path = Path(db_path)

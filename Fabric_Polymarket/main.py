@@ -45,11 +45,24 @@ def run(
 
     runner = NBAMomentumRunner(config=cfg, dry_run=dry_run)
 
-    console.print(f"\n[bold]NBA Momentum Bot[/bold]  —  {'DRY RUN' if dry_run else 'LIVE'}")
-    console.print(f"  Entry threshold : {cfg.get('momentum', {}).get('entry_threshold', 4.0)} pp")
-    console.print(f"  Exit buffer     : {cfg.get('momentum', {}).get('exit_buffer', 2.0)} pp")
-    console.print(f"  Position size   : ${cfg.get('momentum', {}).get('position_size', 10.0)}")
+    q3_cfg = cfg.get("q3_leader", {})
+    mom_cfg = cfg.get("momentum", {})
+    if q3_cfg.get("enabled", False):
+        active_cfg = q3_cfg
+        mode_label = "Q3 LEADER"
+    else:
+        active_cfg = mom_cfg
+        mode_label = "CLASSIC MOMENTUM"
+
+    console.print(f"\n[bold]NBA Momentum Bot[/bold]  —  {'DRY RUN' if dry_run else 'LIVE'}  [{mode_label}]")
+    console.print(f"  Entry threshold : {active_cfg.get('entry_threshold', 4.0)} pp")
+    console.print(f"  Exit buffer     : {active_cfg.get('exit_buffer', 2.0)} pp")
+    console.print(f"  Position size   : ${active_cfg.get('position_size', 10.0)}")
     console.print(f"  Poll interval   : {cfg.get('polling', {}).get('interval_seconds', 5)}s")
+    if q3_cfg.get("enabled", False):
+        console.print(f"  Leader threshold: {active_cfg.get('leader_threshold', 60.0)} %")
+        console.print(f"  Hold seconds    : {active_cfg.get('hold_seconds', 600.0)} s")
+        console.print(f"  Lookback ticks  : {active_cfg.get('lookback_ticks', 12)}")
     console.print()
 
     try:
